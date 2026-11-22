@@ -632,10 +632,26 @@ const _DAY = /^\d{4}-\d{2}-\d{2}$/;
 const validTx = t => !!t && typeof t === "object" && typeof t.id === "string" && t.id.length <= 64 && ACCOUNTS.includes(t.acct) && _DAY.test(t.date || "") &&
   Number.isFinite(t.amount) && typeof t.text === "string" && (t.status === "BOOK" || t.status === "PDNG");
 const _row = t => ({ id: t.id, acct: t.acct, date: t.date, amount: t.amount, cur: typeof t.cur === "string" ? t.cur.slice(0, 3) : "", cp: typeof t.cp === "string" ? t.cp.slice(0, 200) : "", text: t.text.slice(0, 200), status: t.status });
+/* The bank books a card payment on a banking day, so a Saturday purchase arrives over the weekend already dated
+   Monday. Each feed run is its own file, named by when it ran ("20261122T124038Z"), so the day a row arrived is known.
+   A card payment (text starting DK-NOTA or Forretning:) is dated the earlier of the bank's date and the arrival day,
+   in local time; the bank's date is kept as `booked`. Transfers, salary and standing orders keep the bank's date. */
+const _CARD = /^(?:DK-NOTA|Forretning:)/i;
+function runDay(run) {
+  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(String(run || ""));
+  return m ? ymd(new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]))) : null;
+}
 function feedToData(feed) {
   const ids = new Set(), tx = []; let dropped = 0;
   const rows = doc => Array.isArray(doc && doc.tx) ? doc.tx : [];
-  (feed.tx || []).forEach(doc => rows(doc).forEach(t => { if (!validTx(t) || t.status !== "BOOK") dropped++; else if (!ids.has(t.id)) { ids.add(t.id); tx.push(_row(t)); } }));
+  const docs = (feed.tx || []).slice().sort((a, b) => String((a && a.run) || "") < String((b && b.run) || "") ? -1 : 1);     // earliest run first: the first arrival wins
+  docs.forEach(doc => { const day = runDay(doc && doc.run); rows(doc).forEach(t => {
+    if (!validTx(t) || t.status !== "BOOK") { dropped++; return; }
+    if (ids.has(t.id)) return;
+    ids.add(t.id); const r = _row(t);
+    if (day && day < r.date && _CARD.test(r.text)) { r.booked = r.date; r.date = day; }
+    tx.push(r);
+  }); });
   rows(feed.pending).forEach(t => { if (!validTx(t) || t.status !== "PDNG") dropped++; else if (!ids.has(t.id)) { ids.add(t.id); tx.push(_row(t)); } });
   tx.sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : a.id < b.id ? -1 : 1);
   const history = [];
@@ -686,5 +702,5 @@ function mergeState(base, local, remote) { return merge3(base || {}, local, remo
 
 
 /* Node: everything by name, plus live views of the context. */
-if (typeof module !== "undefined" && module.exports) module.exports = Object.defineProperties({ use, GUIDE, median, madOf, paydays, payCycles, phaseList, phaseAt, capacityFrom, standingOrder, guidance, fitout, decisionsDue, spreadOf, spreadInfo, spreadActive, daySpend, SPREAD_MAX, catName, bare, ruleSource, ruleMatches, catSource, transferMate, limitOf, LIMIT_STATUS, ruleStem, addSharedLines, SHARED_LINES, ACCOUNTS, validTx, feedToData, merge3, mergeState, ASK_CEILING, CAT, DEFAULT_CATEGORIES, DOW, EXAMPLE_PLAN, EXAMPLE_RULES, EX_SHOPS, EX_START, GIFT_CAP, IDEAS, MON, MONTHS, SPEND_KINDS, TX, UPCOMING, WEEK_KINDS, addDays, baseState, buildMonthlyReview, buildWeeklyReport, carryInto, catOf, cumulative, cutCandidates, daysBetween, daysIn, dow, escRe, exampleData, exampleState, firstMonday, flowsOf, fmtDay, fmtMonth, hashStr, inRange, isFirstSundayOfMonth, isoWeek, kindOf, kr, kr2, krN, lastCheckin, latestRatings, merchantKey, mergeSeed, mondayOf, monthEndBuffers, monthKey, monthName, monthSpend, monthStart, nameOf, nf0, nf2, normalise, ownBalanceAt, pad, parseD, pct, planOf, planTotal, plannedKinds, recurring, reportHeader, rng, ruleRe, sharedMonth, shiftMonth, spendOf, sum, sundayData, unusual, upcomingWithin, validateState, weekAllowance, weekSpend, weekStatus, weeksTable, wishState, ymd }, {
+if (typeof module !== "undefined" && module.exports) module.exports = Object.defineProperties({ use, runDay, GUIDE, median, madOf, paydays, payCycles, phaseList, phaseAt, capacityFrom, standingOrder, guidance, fitout, decisionsDue, spreadOf, spreadInfo, spreadActive, daySpend, SPREAD_MAX, catName, bare, ruleSource, ruleMatches, catSource, transferMate, limitOf, LIMIT_STATUS, ruleStem, addSharedLines, SHARED_LINES, ACCOUNTS, validTx, feedToData, merge3, mergeState, ASK_CEILING, CAT, DEFAULT_CATEGORIES, DOW, EXAMPLE_PLAN, EXAMPLE_RULES, EX_SHOPS, EX_START, GIFT_CAP, IDEAS, MON, MONTHS, SPEND_KINDS, TX, UPCOMING, WEEK_KINDS, addDays, baseState, buildMonthlyReview, buildWeeklyReport, carryInto, catOf, cumulative, cutCandidates, daysBetween, daysIn, dow, escRe, exampleData, exampleState, firstMonday, flowsOf, fmtDay, fmtMonth, hashStr, inRange, isFirstSundayOfMonth, isoWeek, kindOf, kr, kr2, krN, lastCheckin, latestRatings, merchantKey, mergeSeed, mondayOf, monthEndBuffers, monthKey, monthName, monthSpend, monthStart, nameOf, nf0, nf2, normalise, ownBalanceAt, pad, parseD, pct, planOf, planTotal, plannedKinds, recurring, reportHeader, rng, ruleRe, sharedMonth, shiftMonth, spendOf, sum, sundayData, unusual, upcomingWithin, validateState, weekAllowance, weekSpend, weekStatus, weeksTable, wishState, ymd }, {
   state: { get: () => state }, DATA: { get: () => DATA }, TODAY: { get: () => TODAY } });

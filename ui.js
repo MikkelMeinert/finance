@@ -1,6 +1,6 @@
 "use strict";
 /* =====================================================================
-   finance v0.4.5 (21 Nov 2026)
+   finance v0.4.6 (22 Nov 2026)
    The screens. The money logic is in core.js; storage, encryption and sync are in vault.js.
    index.html holds the markup and styling and no script of its own, so the page's content
    security policy can refuse every inline script.
@@ -10,7 +10,7 @@
    holds no personal data: a test checks this file against the seed.
    Until data is connected the app runs on generated example data.
 ===================================================================== */
-const APP_VERSION = "0.4.5";
+const APP_VERSION = "0.4.6";
 VERSION = APP_VERSION;                                   // core.js and vault.js are loaded above; they hold the logic and the storage
 TODAY = (() => { if (window.FIN_TODAY) return parseD(window.FIN_TODAY); const n = new Date(); return new Date(n.getFullYear(), n.getMonth(), n.getDate()); })();
 MODE = readMode();
@@ -105,7 +105,7 @@ function openTx(id) {
   openSheet(`<h3>${esc(nameOf(t))}</h3>
     <div class="panel" style="padding:4px 14px;background:var(--ground)">
       <div class="kv"><span class="k">Amount</span><span class="v">${kr2(t.amount)} kr.</span></div>
-      <div class="kv"><span class="k">Date</span><span class="v">${esc(fmtDay(parseD(t.date)))}${t.status === "PDNG" ? ", not booked yet" : ""}</span></div>
+      <div class="kv"><span class="k">Date</span><span class="v">${esc(fmtDay(parseD(t.date)))}${t.status === "PDNG" ? ", not booked yet" : ""}${t.booked ? `<br><span class="muted small">Booked by the bank ${esc(fmtDay(parseD(t.booked)))}</span>` : ""}</span></div>
       <div class="kv"><span class="k">Account</span><span class="v">${esc(state.labels[t.acct] || state.labels.own)}</span></div>
       <div class="kv"><span class="k">Bank text</span><span class="v">${esc(t.text)}</span></div>
     </div>
