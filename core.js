@@ -82,9 +82,9 @@ function baseState() {
   return {
     v: 1, labels: { own: "Lønkonto", shared: "Shared account", budget: "Budgetkonto", brother: "Brother", partner: "Partner", tenant: "Tenant", givers: ["Giver 1", "Giver 2", "Giver 3"] },
     categories: DEFAULT_CATEGORIES.map(c => Object.assign({}, c)), rules: [], overrides: {}, notes: {}, spread: {}, ratings: {}, snoozed: {},
-    wishlist: [], gear: [], subs: {}, nordnet: [], gifts: [], checkins: [], decisions: [],
+    wishlist: [], gear: [], subs: {}, nordnet: [], gifts: [], checkins: [], decisions: [], ideas: [],
     housingPlan: {}, savings: { bufferTarget: 25000, askCeiling: JSON.parse(JSON.stringify(ASK_CEILING)), giftCap: JSON.parse(JSON.stringify(GIFT_CAP)) },
-    floor5: { loan: "Not started" }, settings: { wishlistThreshold: 500, coolingDays: 7 }
+    floor5: { loan: "Not started" }, settings: { wishlistThreshold: 500, coolingDays: 7, bigIn: 1000 }
   };
 }
 function exampleState(today, seed) {
@@ -196,6 +196,34 @@ function transferMate(t) {
   const l = _byAmt.get(Math.round(Math.abs(t.amount) * 100)) || [], d = parseD(t.date);
   return l.find(o => o !== t && o.acct !== t.acct && Math.sign(o.amount) === -Math.sign(t.amount) && Math.abs(daysBetween(parseD(o.date), d)) <= 2) || null;
 }
+/* Paid back: you pay for something and a friend sends the same amount back on MobilePay within five days, either
+   side (the card payment can book after the MobilePay arrives). Both rows then count as nothing anywhere. Pairs are
+   found on the data alone, nearest date first, each row used once; your own category on the MobilePay row, or a flow
+   category on the payment, undoes the pair. */
+const PAYBACK_DAYS = 5, _MP_IN = /^MobilePay\b/i;
+let _pbSrc = null, _pbDay = "", _pb = new Map();
+function _payPairs() {
+  _split();
+  if (_pbSrc === _txSrc && _pbDay === _txDay) return _pb;
+  _pbSrc = _txSrc; _pbDay = _txDay; _pb = new Map();
+  const ins = _tx.filter(t => t.acct === "own" && t.amount > 0 && t.status === "BOOK" && _MP_IN.test(String(t.text || ""))).sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+  const outs = _tx.filter(t => t.acct === "own" && t.amount < 0 && t.status === "BOOK");
+  ins.forEach(y => {
+    const d = parseD(y.date);
+    const c = outs.filter(x => !_pb.has(x.id) && Math.abs(-x.amount - y.amount) <= 1 && Math.abs(daysBetween(parseD(x.date), d)) <= PAYBACK_DAYS)
+      .sort((a, b) => Math.abs(daysBetween(parseD(a.date), d)) - Math.abs(daysBetween(parseD(b.date), d)))[0];
+    if (c) { _pb.set(c.id, y); _pb.set(y.id, c); }
+  });
+  return _pb;
+}
+function paidBack(t) {
+  if (!t || t.acct !== "own" || !state) return null;
+  const m = _payPairs().get(t.id); if (!m) return null;
+  const y = t.amount > 0 ? t : m, x = t.amount > 0 ? m : t;
+  if ((state.overrides || {})[y.id]) return null;
+  const k = kindOf(catSource(x).cat); if (k && !SPEND_KINDS.includes(k)) return null;
+  return m;
+}
 const TX = () => { _split(); return _tx; };
 const UPCOMING = () => { _split(); return _up; };
 /* Some banks send no counterparty name, only a text. The name shown and grouped on is whichever exists.
@@ -227,7 +255,7 @@ const catName = id => id ? ((CAT(id) || {}).name || id) : "Uncategorised";
 const kindOf = id => { const c = CAT(id); return c ? c.kind : null; };
 const SPEND_KINDS = ["variable", "protected", "fixed"];
 const WEEK_KINDS = ["variable", "protected"];          // protected budgets count in the week; fixed charges don't
-const merchantKey = t => nameOf(t).toLowerCase().replace(/[0-9]/g, "").replace(/\s+/g, " ").trim();
+const merchantKey = t => ruleStem(nameOf(t)).toLowerCase().replace(/[0-9]/g, "").replace(/\s+/g, " ").trim();
 const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const _re = new Map();
 /* \b in JavaScript only knows a-z, so "\bblå\b" would never match. Rules get a word boundary that knows æ, ø, å, ü and friends. */
@@ -235,10 +263,21 @@ const _W = "[A-Za-z0-9_\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u00FF]", _B = "(?
 const ruleSource = p => String(p).replace(/\\\\|\\b/g, m => m === "\\b" ? _B : m);
 function ruleRe(p) { if (!_re.has(p)) { try { _re.set(p, new RegExp(ruleSource(p), "i")); } catch (e) { _re.set(p, null); } } return _re.get(p); }
 /* Where a row's category comes from: your choice for that row, then the rules in order, then a matched own transfer. */
+/* A rule may carry an amount: it then catches only money out of exactly that size, wherever it is bought.
+   Money in of at least settings.bigIn (1.000 kr.) that a rule would put under a spending line, or call an own
+   transfer when no matching move between your accounts exists, waits for you instead: a gift or a refund must never
+   be read as negative spending. */
+const bigIn = () => { const v = Number(((state && state.settings) || {}).bigIn); return Number.isFinite(v) && v > 0 ? v : 1000; };
+const ruleFits = (r, t) => r.amount == null || (t.amount < 0 && Math.abs(-t.amount - Number(r.amount)) < 0.005);
 function catSource(t) {
   if (state.overrides[t.id]) return { cat: state.overrides[t.id], by: "you" };
   const hay = [t.cp, bare(t.text)].filter(Boolean).join(" ");
-  for (const r of state.rules) { if (r.acct && r.acct !== t.acct) continue; const re = ruleRe(r.pattern); if (re && re.test(hay)) return { cat: r.cat, by: "rule", rule: r }; }
+  for (const r of state.rules) {
+    if (r.acct && r.acct !== t.acct) continue; if (!ruleFits(r, t)) continue;
+    const re = ruleRe(r.pattern); if (!re || !re.test(hay)) continue;
+    if (t.acct === "own" && t.amount >= bigIn() && (SPEND_KINDS.includes(kindOf(r.cat)) || (r.cat === "transfer" && !transferMate(t)))) return { cat: null, by: "look", rule: r };
+    return { cat: r.cat, by: "rule", rule: r };
+  }
   const mate = transferMate(t);
   return mate ? { cat: "transfer", by: "transfer", mate } : { cat: null, by: null };
 }
@@ -256,7 +295,7 @@ function ruleMatches(p, acct) {
    a receipt code or a scrubbed number), never before the first word. "7-ELEVEN B011" gives "7-ELEVEN". */
 const ruleStem = n => { const w = String(n || "").trim().split(/\s+/), i = w.findIndex((x, k) => k > 0 && /\d|\[(?:number|account)\]/.test(x)); return (i > 0 ? w.slice(0, i) : w).join(" ").replace(/[\s*\-.,:;]+$/, ""); };
 function spendOf(t, kinds) {
-  if (t.acct !== "own") return 0;
+  if (t.acct !== "own" || paidBack(t)) return 0;
   const c = catOf(t);
   if (c === null) return t.amount < 0 && kinds.includes("variable") ? -t.amount : 0;
   return kinds.includes(kindOf(c)) ? -t.amount : 0;
@@ -275,7 +314,20 @@ const weekAllowance = () => plannedKinds(WEEK_KINDS) * 12 / 52;
    holds the number of weeks by transaction id. The week then counts amount ÷ weeks in each of those weeks, on the
    payment's own day in the first week and on Monday after that. Months still count it on its date. */
 const SPREAD_MAX = 12;
-const spreadOf = t => { const n = Math.round(Number(((state && state.spread) || {})[t.id])); return n >= 2 && n <= SPREAD_MAX ? n : 1; };
+const _spr = t => ((state && state.spread) || {})[t.id];
+const spreadOf = t => { const v = _spr(t); if (v && typeof v === "object") return 1; const n = Math.round(Number(v)); return n >= 2 && n <= SPREAD_MAX ? n : 1; };
+/* A payment for a longer stretch (a year of a subscription) can instead be spread over 2 to 24 months: state.spread
+   then holds { m: months }. Every view counts amount ÷ months, the first share on the payment's day and the rest on
+   the 1st of each following month: the month, the week (where the line counts in it) and the pay cycles. */
+const SPREAD_MONTHS_MAX = 24;
+const monthsOf = t => { const v = _spr(t); const n = v && typeof v === "object" ? Math.round(Number(v.m)) : 0; return n >= 2 && n <= SPREAD_MONTHS_MAX ? n : 1; };
+const shareDays = t => { const m = monthsOf(t), out = [t.date]; for (let k = 1; k < m; k++) out.push(shiftMonth(t.date.slice(0, 7), k) + "-01"); return out; };
+/* What a row adds to spending between days a and b, with any month spread applied. */
+function shareIn(t, kinds, a, b) {
+  const v = spendOf(t, kinds); if (!v) return 0;
+  const m = monthsOf(t); if (m === 1) return t.date >= a && t.date <= b ? v : 0;
+  return shareDays(t).filter(d => d >= a && d <= b).length * v / m;
+}
 function spreadInfo(t) {
   const n = spreadOf(t); if (n < 2) return null;
   const first = mondayOf(parseD(t.date));
@@ -284,6 +336,7 @@ function spreadInfo(t) {
 function daySpend(ds) {
   let s = 0;
   TX().forEach(t => {
+    if (monthsOf(t) > 1) { s += shareIn(t, WEEK_KINDS, ds, ds); return; }
     const n = spreadOf(t);
     if (n === 1) { if (t.date === ds) s += spendOf(t, WEEK_KINDS); return; }
     if (t.date === ds) { s += spendOf(t, WEEK_KINDS) / n; return; }
@@ -294,6 +347,9 @@ function daySpend(ds) {
   return s;
 }
 const spreadActive = (a, b) => TX().map(t => Object.assign({ t }, spreadInfo(t))).filter(x => x.n && ymd(x.first) <= b && ymd(x.last) >= a);
+/* Month spreads still running between days a and b. */
+const spreadMonthsActive = (a, b) => TX().filter(t => monthsOf(t) > 1).map(t => { const d = shareDays(t); return { t, m: d.length, monthly: spendOf(t, SPEND_KINDS) / d.length, first: d[0], last: d[d.length - 1] }; })
+  .filter(x => x.monthly && x.first <= b && x.last.slice(0, 7) >= a.slice(0, 7));
 function weekSpend(mon) { let s = 0; for (let i = 0; i < 7; i++) s += daySpend(ymd(addDays(mon, i))); return s; }
 function firstMonday() {
   const dates = TX().map(t => t.date).sort();
@@ -321,12 +377,13 @@ function monthSpend(mk, upToDay) {
   const a = mk + "-01", b = mk + "-" + pad(upToDay || daysIn(mk));
   const tx = TX().filter(t => inRange(t, a, b) && t.acct === "own");
   const by = {}; let total = 0;
-  tx.forEach(t => { const v = spendOf(t, SPEND_KINDS); if (!v) return; const c = catOf(t) || "_none"; by[c] = (by[c] || 0) + v; total += v; });
+  TX().forEach(t => { if (t.acct !== "own" || (t.date > b) || (monthsOf(t) === 1 && t.date < a)) return; const v = shareIn(t, SPEND_KINDS, a, b); if (!v) return; const c = catOf(t) || "_none"; by[c] = (by[c] || 0) + v; total += v; });
   return { tx, by, total, count: tx.filter(t => spendOf(t, SPEND_KINDS) > 0).length };
 }
 function cumulative(mk, upToDay) {
   const out = []; let acc = 0;
-  for (let d = 1; d <= upToDay; d++) { const ds = mk + "-" + pad(d); acc += sum(TX().filter(t => t.date === ds), t => spendOf(t, SPEND_KINDS)); out.push(acc); }
+  const rows = TX().filter(t => t.acct === "own" && t.date <= mk + "-" + pad(upToDay) && (t.date >= mk + "-01" || monthsOf(t) > 1));
+  for (let d = 1; d <= upToDay; d++) { const ds = mk + "-" + pad(d); acc += sum(rows, t => shareIn(t, SPEND_KINDS, ds, ds)); out.push(acc); }
   return out;
 }
 function sharedMonth(mk) {
@@ -342,7 +399,7 @@ function flowsOf(mk) {
   const a = mk + "-01", b = mk + "-" + pad(daysIn(mk)), own = TX().filter(t => t.acct === "own" && inRange(t, a, b) && t.status === "BOOK");
   const k = id => sum(own.filter(t => catOf(t) === id), t => t.amount);
   return { salary: k("salary"), income: k("income") + k("giftin"), housing: -k("housing"), savings: -k("savings"), transfer: -k("transfer"),
-    spending: sum(own, t => spendOf(t, SPEND_KINDS)), net: sum(own, t => t.amount) };
+    spending: monthSpend(mk).total, net: sum(own, t => t.amount) };
 }
 /* Lønkonto balance at the end of any day, rebuilt backwards from today's balance. */
 function ownBalanceAt(ds) {
@@ -375,12 +432,15 @@ function payCycles() {
     const from = pays[i], to = ymd(addDays(parseD(pays[i + 1]), -1)), cover = shiftMonth(from.slice(0, 7), 1);
     if (today <= cover + "-" + pad(daysIn(cover))) continue;
     let salary = 0, saved = 0, other = 0; const lumps = [];
-    TX().filter(t => (t.acct === "own" || t.acct === "budget") && t.status === "BOOK" && inRange(t, from, to)).forEach(t => {
+    TX().filter(t => (t.acct === "own" || t.acct === "budget") && t.status === "BOOK" && t.date <= to).forEach(t => {
+      if (paidBack(t)) return;
       const c = catOf(t);
       if (c === "housing") return;
+      if (t.acct === "own" && (c === null ? t.amount < 0 : SPEND_KINDS.includes(kindOf(c)))) { other -= shareIn(t, SPEND_KINDS, from, to); return; }   // spending, month spreads applied
+      if (t.date < from) return;
       if (c === "salary") salary += t.amount;
       else if (c === "savings") saved -= t.amount;
-      else if (t.amount > 0 && (c === "giftin" || c === "income")) lumps.push(t);
+      else if (t.amount > 0 && (c === "giftin" || c === "income" || (c === null && t.acct === "own"))) lumps.push(t);   // money in you haven't named yet is one-off until you say otherwise
       else other += t.amount;
     });
     const housing = -sum(TX().filter(t => t.acct === "own" && t.status === "BOOK" && catOf(t) === "housing" && t.date.startsWith(cover)), t => t.amount);
@@ -416,7 +476,8 @@ function capacityFrom(cs, mk) {
 function standingOrder(cs) {
   const S = state.savings || {};
   if (Number.isFinite(S.order)) return S.order;
-  const r = cs.slice(-3).map(c => c.saved - (c.lumps > 0 ? Math.min(c.saved, c.lumps) : 0));   // a gift passed on to Nordnet is not the order
+  const i = cs.findIndex(c => c.saved > 0), since = i < 0 ? [] : cs.slice(i);                    // cycles before the first payment to Nordnet say nothing about the order
+  const r = since.slice(-3).map(c => c.saved - (c.lumps > 0 ? Math.min(c.saved, c.lumps) : 0));   // a gift passed on to Nordnet is not the order
   return r.length ? median(r) : 0;
 }
 function guidance() {
@@ -432,11 +493,21 @@ function guidance() {
   else if (dn.length === GUIDE.lowerAfter && order > 0 && dn.every(h => h.trough != null && h.trough < now.floor) && dn[1].trough < dn[0].trough) suggest = { kind: "lower", to: Math.max(0, stepDown(order / 2)), why: "buffer" };
   const ahead = now.path.slice(1).find(p => p.from <= shiftMonth(mk, 3) && Math.max(0, p.conservative) < order);
   const phaseWarning = ahead ? { from: ahead.from, label: ahead.label, to: Math.max(0, ahead.conservative), draw: Math.max(0, -ahead.conservative) } : null;
-  /* Lump sums: one-off money in the last cycle, ASK first up to the room left, the rest to the depot. */
-  const nn = (state.nordnet || []).slice().sort((a, b) => a.month < b.month ? -1 : 1).pop() || {}, lastC = all[all.length - 1];
-  const room = Number.isFinite(nn.askLeft) ? nn.askLeft : null;
-  const sweep = lastC && lastC.lumps > 0 ? { amount: lastC.lumps, toAsk: room == null ? null : Math.min(lastC.lumps, room), toDepot: room == null ? null : Math.max(0, lastC.lumps - room), room } : null;
-  return { cycles: all, hist, now, order, suggest, phaseWarning, sweep, fitout: fitout(now, nn), learning: all.length < GUIDE.raiseAfter, decisionsDue: decisionsDue() };
+  /* Lump sums: one-off money in since the start of the last complete cycle, shown from the day it lands, less what
+     has gone to Nordnet beyond the standing order since then. ASK first up to the room left, the rest to the depot. */
+  const nn = (state.nordnet || []).slice().sort((a, b) => a.month < b.month ? -1 : 1).pop() || {};
+  const room = Number.isFinite(nn.askLeft) ? nn.askLeft : null, pays = paydays(), start = pays.length >= 2 ? pays[pays.length - 2] : pays[0] || null;
+  let sweep = null;
+  if (start) {
+    const rows = TX().filter(t => t.acct === "own" && t.status === "BOOK" && t.date >= start && !paidBack(t));
+    const lumpRows = rows.filter(t => t.amount > 0 && [null, "giftin", "income"].includes(catOf(t)));
+    const received = sum(lumpRows, t => t.amount), regular = t => order > 0 && Math.abs(-t.amount - order) <= 1;   // a payment the size of the order is the order
+    const moved = Math.max(0, -sum(rows.filter(t => catOf(t) === "savings" && !regular(t)), t => t.amount)), amount = Math.max(0, received - moved);
+    if (amount > 0) sweep = { amount, received, moved, rows: lumpRows, toAsk: room == null ? null : Math.min(amount, room), toDepot: room == null ? null : Math.max(0, amount - room), room,
+      unnamed: lumpRows.filter(t => catOf(t) === null).length };
+  }
+  return { cycles: all, hist, now, order, suggest, phaseWarning, sweep, fitout: fitout(now, nn), learning: all.length < GUIDE.raiseAfter, decisionsDue: decisionsDue(),
+    noPhases: !phaseList().length };
 }
 /* The fit-out at handover: ASK and depot now, plus the guidance amount each month until then (no growth assumed),
    against your share. What is left is the loan; also shown if markets are 20 % down at handover. */
@@ -510,7 +581,10 @@ function wishState(w) {
 }
 function unusual(a, b) {
   const out = [];
-  TX().filter(t => inRange(t, a, b) && spendOf(t, SPEND_KINDS) > 0).forEach(t => {
+  /* A charge on a fixed line planned at 0 (a yearly subscription, say): it never shows in the weekly number. */
+  TX().filter(t => inRange(t, a, b) && t.acct === "own" && t.amount < 0 && !paidBack(t) && monthsOf(t) === 1 && kindOf(catOf(t)) === "fixed" && !planOf(catOf(t)))
+    .forEach(t => out.push({ t, why: "a fixed line planned at 0; spread it over months if it pays for a longer stretch" }));
+  TX().filter(t => inRange(t, a, b) && spendOf(t, SPEND_KINDS) > 0 && !out.some(o => o.t === t)).forEach(t => {
     const hist = TX().filter(h => h.date < a && merchantKey(h) === merchantKey(t) && h.amount < 0).map(h => -h.amount).sort((x, y) => x - y);
     if (hist.length >= 3) { const med = hist[Math.floor(hist.length / 2)]; if (-t.amount > med * 2.5 && -t.amount > 150) out.push({ t, why: "about " + Math.round(-t.amount / med) + "× your usual there" }); }
     else if (hist.length === 0 && -t.amount >= 300) out.push({ t, why: "first time at this place" });
@@ -547,13 +621,16 @@ function buildWeeklyReport() {
   L.push(`This week so far: ${krN(w.spent)} of ${krN(w.allowance)} kr., ${krN(w.carried)} carried in, ${w.pending} pending card payments.`, "");
   const sp = spreadActive(a, ymd(w.sun));
   if (sp.length) L.push("## Spread over weeks", ...sp.map(x => `- ${x.t.date} ${nameOf(x.t)} ${krN(-x.t.amount)} kr. over ${x.n} weeks: ${krN(x.weekly)} a week, weeks ${isoWeek(x.first)} to ${isoWeek(x.last)}`), "");
+  const spm = spreadMonthsActive(a, ymd(w.sun));
+  if (spm.length) L.push("## Spread over months", ...spm.map(spreadMonthLine), "");
   const soon = upcomingWithin(7);
   L.push(`Scheduled by the bank in the next 7 days: ${soon.length ? soon.length + (soon.length > 1 ? " payments, " : " payment, ") + krN(-sum(soon, t => t.amount)) + " kr" : "none"}.`, "");
   L.push("## Unusual", ...(unus.length ? unus.map(u => `- ${u.t.date} ${nameOf(u.t)} ${krN(-u.t.amount)} kr.: ${u.why}`) : ["- none"]), ...newRec.map(r => `- new recurring: ${r.name} ${krN(r.amount)} kr.`), "");
   const unc = TX().filter(t => t.date >= a && spendOf(t, SPEND_KINDS) > 0 && catOf(t) === null);
   L.push("## Uncategorised since last time", ...(unc.length ? unc.map(t => `- ${t.date} ${nameOf(t)} ${krN(-t.amount)} kr.`) : ["- none"]), "");
   L.push("## Wishlist due", ...(due.length ? due.map(d => `- ${d.name} ${krN(d.price)} kr.`) : ["- none"]), "");
-  L.push("## Cut idea", idea ? `- ${idea.cat.name}: ${krN(idea.spend)} kr./month vs plan ${krN(idea.cat.plan || 0)}, value ${idea.rating}` : "- none");
+  L.push("## Cut idea", idea ? `- ${idea.cat.name}: ${krN(idea.spend)} kr./month vs plan ${krN(idea.cat.plan || 0)}, value ${idea.rating}` : "- none", "");
+  L.push(...ideaLines());
   return L.join("\n");
 }
 function buildMonthlyReview() {
@@ -605,13 +682,40 @@ function buildMonthlyReview() {
   /* What went to Other, and every note: the material for adjusting the categories. */
   const notes = state.notes || {}, noted = TX().filter(t => t.date >= a && (notes[t.id] || (catOf(t) === "other" && t.amount < 0))).sort((x, y) => x.date < y.date ? -1 : x.date > y.date ? 1 : 0);
   L.push("## Other, and your notes since " + a, ...(noted.length ? noted.map(t => `- ${t.date} ${nameOf(t)} ${krN(-t.amount)} kr. (${catName(catOf(t))})${notes[t.id] ? ": " + String(notes[t.id]).replace(/\s+/g, " ").slice(0, 120) : ", no note"}`) : ["- none"]), "");
+  const pb = TX().filter(t => t.date >= a && t.amount < 0 && paidBack(t));
+  L.push("## Paid back on MobilePay since " + a + " (counted as nothing)", ...(pb.length ? pb.map(t => { const y = paidBack(t); return `- ${t.date} ${nameOf(t)} ${krN(-t.amount)} kr., back ${y.date}`; }) : ["- none"]), "");
+  const spm = spreadMonthsActive(a, ymd(TODAY));
+  if (spm.length) L.push("## Spread over months", ...spm.map(spreadMonthLine), "");
   const newRules = state.rules.filter(r => r.created && r.created >= a);
   L.push("## Rules you added since " + a, ...(newRules.length ? newRules.map(r => `- ${r.pattern} -> ${catName(r.cat)}`) : ["- none"]), "");
   const nn = state.nordnet.slice().sort((x, y) => x.month < y.month ? -1 : 1);
   L.push("## Savings", ...nn.slice(-3).map(n => `- Nordnet ${n.month}: ASK ${krN(n.ask || 0)}, depot ${krN(n.depot || 0)}, ASK room left ${krN(n.askLeft || 0)}`),
     DATA.balances ? `- Today: lønkonto ${krN(DATA.balances.own)}, shared ${krN(DATA.balances.shared)}` : "- No bank balances yet",
-    `- 5th floor: your fit-out share ${krN(state.savings.fitoutShare || 0)}, loan ${(state.floor5 || {}).loan || "not started"}`);
+    `- 5th floor: your fit-out share ${krN(state.savings.fitoutShare || 0)}, loan ${(state.floor5 || {}).loan || "not started"}`, "");
+  L.push(...guideLines(), "", ...ideaLines());
   return L.join("\n");
+}
+const spreadMonthLine = x => `- ${x.t.date} ${nameOf(x.t)} ${krN(-x.t.amount)} kr. over ${x.m} months: ${krN(x.monthly)} a month, ${fmtMonth(x.first.slice(0, 7))} to ${fmtMonth(x.last.slice(0, 7))}`;
+/* Ideas and bugs you logged in the app, for the next build session. */
+function ideaLines() {
+  const open = (state.ideas || []).filter(i => i && !i.done).sort((x, y) => x.date < y.date ? -1 : 1);
+  return ["## App ideas and bugs you logged (open)", ...(open.length ? open.map(i => `- ${i.date}: ${String(i.text).replace(/\s+/g, " ").slice(0, 300)}`) : ["- none"])];
+}
+/* The investing guide in words, for the monthly review. Information, not advice. */
+function guideLines() {
+  const g = guidance(), n = g.now, L = [`## Investing guide (information, not advice; ${g.learning ? "learning: " + g.cycles.length + " of " + GUIDE.raiseAfter + " complete pay cycles" : g.cycles.length + " complete pay cycles"})`];
+  if (g.noPhases) L.push("- No savings phases in the state: load the seed file again, or the guide sees only today's housing and income.");
+  L.push("Cycle | covers | salary | housing | spending | surplus | to Nordnet | one-off in | lønkonto the day before next salary");
+  g.cycles.forEach(c => L.push([c.from + " to " + c.to, c.cover, krN(c.salary), krN(c.housing), krN(c.spending), krN(c.surplus), krN(c.saved), krN(c.lumps), c.trough == null ? "-" : krN(c.trough)].join(" | ")));
+  L.push(`- Figure now: ${krN(n.investable)} kr. a month (spending ${krN(n.spend)}: plan ${krN(n.prior)}${n.observed == null ? "" : ", cycles " + krN(n.observed)}; spread ${krN(n.spread)}${n.topUp ? "; " + krN(n.topUp) + " to the buffer first" : ""}). Standing order ${krN(g.order)}.`);
+  n.path.slice(1).forEach(p => L.push(`- From ${p.from}${p.fromLate ? " (late: " + p.fromLate + ")" : ""}, ${p.label}: ${p.conservative >= 0 ? krN(p.conservative) + " kr. a month" : "short by " + krN(-p.conservative) + " kr. a month"} (housing ${krN(p.housing)}, net pay ${krN(p.net)}).`));
+  if (g.suggest) L.push(`- Suggestion: ${g.suggest.kind} the standing order to ${krN(g.suggest.to)}${g.suggest.why === "buffer" ? " while the buffer is below target" : ""}.`);
+  if (g.phaseWarning) L.push(`- From ${g.phaseWarning.from} the figure falls to ${krN(g.phaseWarning.to)}, below the order.`);
+  if (g.sweep) L.push(`- One-off money in: ${krN(g.sweep.amount)} kr. not yet moved${g.sweep.toAsk == null ? "" : ": " + krN(g.sweep.toAsk) + " fits the ASK room, " + krN(g.sweep.toDepot) + " to the depot"}.${g.sweep.unnamed ? " " + g.sweep.unnamed + " of the rows have no category yet." : ""}`);
+  const f = g.fitout;
+  if (f) L.push(`- 5th floor: ${krN(f.portfolio)} in ASK and depot plus the figure each month gives ${krN(f.base.value)} at ${f.base.month}; loan ${krN(f.base.loan)}, or ${krN(f.base.loanIfDown)} if markets are 20 % down.`);
+  g.decisionsDue.forEach(d => L.push(`- Decision to review: ${d.date} ${d.text}`));
+  return L;
 }
 
 /* ---------- reading a state file ---------- */
@@ -674,7 +778,7 @@ function feedToData(feed) {
    the repository's state now. A change made on one side only is kept. When both sides changed the same thing,
    lists are merged item by item (by id) and the local value wins for a single value. Something deleted on
    one side stays deleted unless the other side changed it. */
-const _KEYS = { categories: "id", rules: "id", wishlist: "id", gear: "id", nordnet: "month", decisions: "id", checkins: c => c.date + "|" + c.kind, gifts: g => g.giver + "|" + g.date + "|" + g.amount };
+const _KEYS = { categories: "id", rules: "id", wishlist: "id", gear: "id", nordnet: "month", decisions: "id", ideas: "id", checkins: c => c.date + "|" + c.kind, gifts: g => g.giver + "|" + g.date + "|" + g.amount };
 const _same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const _plain = x => !!x && typeof x === "object" && !Array.isArray(x);
 function merge3(b, l, r, key) {
@@ -702,5 +806,5 @@ function mergeState(base, local, remote) { return merge3(base || {}, local, remo
 
 
 /* Node: everything by name, plus live views of the context. */
-if (typeof module !== "undefined" && module.exports) module.exports = Object.defineProperties({ use, runDay, GUIDE, median, madOf, paydays, payCycles, phaseList, phaseAt, capacityFrom, standingOrder, guidance, fitout, decisionsDue, spreadOf, spreadInfo, spreadActive, daySpend, SPREAD_MAX, catName, bare, ruleSource, ruleMatches, catSource, transferMate, limitOf, LIMIT_STATUS, ruleStem, addSharedLines, SHARED_LINES, ACCOUNTS, validTx, feedToData, merge3, mergeState, ASK_CEILING, CAT, DEFAULT_CATEGORIES, DOW, EXAMPLE_PLAN, EXAMPLE_RULES, EX_SHOPS, EX_START, GIFT_CAP, IDEAS, MON, MONTHS, SPEND_KINDS, TX, UPCOMING, WEEK_KINDS, addDays, baseState, buildMonthlyReview, buildWeeklyReport, carryInto, catOf, cumulative, cutCandidates, daysBetween, daysIn, dow, escRe, exampleData, exampleState, firstMonday, flowsOf, fmtDay, fmtMonth, hashStr, inRange, isFirstSundayOfMonth, isoWeek, kindOf, kr, kr2, krN, lastCheckin, latestRatings, merchantKey, mergeSeed, mondayOf, monthEndBuffers, monthKey, monthName, monthSpend, monthStart, nameOf, nf0, nf2, normalise, ownBalanceAt, pad, parseD, pct, planOf, planTotal, plannedKinds, recurring, reportHeader, rng, ruleRe, sharedMonth, shiftMonth, spendOf, sum, sundayData, unusual, upcomingWithin, validateState, weekAllowance, weekSpend, weekStatus, weeksTable, wishState, ymd }, {
+if (typeof module !== "undefined" && module.exports) module.exports = Object.defineProperties({ use, runDay, GUIDE, median, madOf, paydays, payCycles, phaseList, phaseAt, capacityFrom, standingOrder, guidance, fitout, decisionsDue, spreadOf, spreadInfo, spreadActive, daySpend, SPREAD_MAX, SPREAD_MONTHS_MAX, monthsOf, shareDays, shareIn, spreadMonthsActive, paidBack, PAYBACK_DAYS, bigIn, ruleFits, guideLines, ideaLines, catName, bare, ruleSource, ruleMatches, catSource, transferMate, limitOf, LIMIT_STATUS, ruleStem, addSharedLines, SHARED_LINES, ACCOUNTS, validTx, feedToData, merge3, mergeState, ASK_CEILING, CAT, DEFAULT_CATEGORIES, DOW, EXAMPLE_PLAN, EXAMPLE_RULES, EX_SHOPS, EX_START, GIFT_CAP, IDEAS, MON, MONTHS, SPEND_KINDS, TX, UPCOMING, WEEK_KINDS, addDays, baseState, buildMonthlyReview, buildWeeklyReport, carryInto, catOf, cumulative, cutCandidates, daysBetween, daysIn, dow, escRe, exampleData, exampleState, firstMonday, flowsOf, fmtDay, fmtMonth, hashStr, inRange, isFirstSundayOfMonth, isoWeek, kindOf, kr, kr2, krN, lastCheckin, latestRatings, merchantKey, mergeSeed, mondayOf, monthEndBuffers, monthKey, monthName, monthSpend, monthStart, nameOf, nf0, nf2, normalise, ownBalanceAt, pad, parseD, pct, planOf, planTotal, plannedKinds, recurring, reportHeader, rng, ruleRe, sharedMonth, shiftMonth, spendOf, sum, sundayData, unusual, upcomingWithin, validateState, weekAllowance, weekSpend, weekStatus, weeksTable, wishState, ymd }, {
   state: { get: () => state }, DATA: { get: () => DATA }, TODAY: { get: () => TODAY } });

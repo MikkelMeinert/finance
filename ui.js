@@ -1,6 +1,6 @@
 "use strict";
 /* =====================================================================
-   finance v0.4.6 (22 Nov 2026)
+   finance v0.5.0 (1 Dec 2026)
    The screens. The money logic is in core.js; storage, encryption and sync are in vault.js.
    index.html holds the markup and styling and no script of its own, so the page's content
    security policy can refuse every inline script.
@@ -10,7 +10,7 @@
    holds no personal data: a test checks this file against the seed.
    Until data is connected the app runs on generated example data.
 ===================================================================== */
-const APP_VERSION = "0.4.6";
+const APP_VERSION = "0.5.0";
 VERSION = APP_VERSION;                                   // core.js and vault.js are loaded above; they hold the logic and the storage
 TODAY = (() => { if (window.FIN_TODAY) return parseD(window.FIN_TODAY); const n = new Date(); return new Date(n.getFullYear(), n.getMonth(), n.getDate()); })();
 MODE = readMode();
@@ -42,7 +42,10 @@ function txRow(t) {
   if (t.acct === "budget") tags.push(`<span class="tag">${esc(state.labels.budget)}</span>`);
   if (pend) tags.push('<span class="tag">Pending</span>');
   if (spreadOf(t) > 1) tags.push(`<span class="tag">Over ${spreadOf(t)} weeks</span>`);
-  if (!c && t.amount < 0) tags.push('<span class="tag ask">Pick a category</span>');
+  if (monthsOf(t) > 1) tags.push(`<span class="tag">Over ${monthsOf(t)} months</span>`);
+  const pb = paidBack(t);
+  if (pb) tags.push('<span class="tag">Paid back</span>');
+  else if (!c && (t.amount < 0 || catSource(t).by === "look")) tags.push(`<span class="tag ask">${t.amount > 0 ? "What was this?" : "Pick a category"}</span>`);
   if (kind === "flow") tags.push(`<span class="tag">${catSource(t).by === "transfer" ? "Matched transfer" : "Flow"}</span>`);
   return `<button class="row${pend ? " pending" : ""}" data-tx="${esc(t.id)}">
     <span class="main"><span class="name">${esc(nameOf(t))}</span>
@@ -109,14 +112,18 @@ function openTx(id) {
       <div class="kv"><span class="k">Account</span><span class="v">${esc(state.labels[t.acct] || state.labels.own)}</span></div>
       <div class="kv"><span class="k">Bank text</span><span class="v">${esc(t.text)}</span></div>
     </div>
+    ${paidBack(t) ? `<p class="note">Paid back: ${esc(nameOf(paidBack(t)))} ${t.amount > 0 ? "cost" : "sent"} the same amount on ${esc(fmtDay(parseD(paidBack(t).date)))}, so both rows count as nothing. Pick a category on the MobilePay row if it was something else.</p>` : ""}
+    ${src.by === "look" ? `<p class="note">Money in of ${esc(kr(bigIn()))} or more. A general rule would call it ${esc(catName(src.rule.cat))}; say what it was instead, for example Gift received, or the category it pays back.</p>` : ""}
     ${src.by === "transfer" ? `<p class="note">Counted as an own transfer: the same amount ${src.mate.amount > 0 ? "arrived on" : "left"} ${esc(state.labels[src.mate.acct] || src.mate.acct)} on ${esc(fmtDay(parseD(src.mate.date)))}. Pick a category if it was something else.</p>` : ""}
     <div class="field"><label>Category</label><div class="catpick" id="pick">${choices.map(c => `<button data-c="${c.id}" class="${c.id === cur ? "on" : ""}">${esc(c.name)}</button>`).join("")}</div></div>
     <div class="field"><label for="txNote">Note</label>
       <input id="txNote" type="text" maxlength="120" autocomplete="off" value="${esc((state.notes || {})[t.id] || "")}" placeholder="What was it? Optional">
       <span class="note" id="noteHint" ${cur === "other" ? "" : "hidden"}>Say what it was. The monthly review lists everything under Other with its note, so the categories can be adjusted.</span></div>
-    ${t.acct === "own" && t.amount < 0 ? `<div class="field"><label for="txSpread">In the weekly number</label>
-      <select id="txSpread">${Array.from({ length: SPREAD_MAX }, (_, i) => i + 1).map(n => `<option value="${n}"${spreadOf(t) === n ? " selected" : ""}>${n === 1 ? "All in its own week" : "Spread over " + n + " weeks, " + krN(-t.amount / n) + " kr. a week"}</option>`).join("")}</select>
-      <span class="note">For a prepayment, such as a team that runs for several weeks. The month still counts it on its date.</span></div>` : ""}
+    ${t.acct === "own" && t.amount < 0 ? `<div class="field"><label for="txSpread">Spread the cost</label>
+      <select id="txSpread"><option value="1"${spreadOf(t) === 1 && monthsOf(t) === 1 ? " selected" : ""}>No, all on its own date</option>
+        ${Array.from({ length: SPREAD_MAX - 1 }, (_, i) => i + 2).map(n => `<option value="w${n}"${spreadOf(t) === n ? " selected" : ""}>Over ${n} weeks, ${krN(-t.amount / n)} kr. a week</option>`).join("")}
+        ${[2, 3, 4, 5, 6, 9, 12, 18, 24].map(n => `<option value="m${n}"${monthsOf(t) === n ? " selected" : ""}>Over ${n} months, ${krN(-t.amount / n)} kr. a month</option>`).join("")}</select>
+      <span class="note">Weeks: for a prepayment such as a team that runs for a few weeks; only the weekly number is spread. Months: for a longer stretch such as a year of a subscription; every view counts a share each month.</span></div>` : ""}
     <label class="check"><input type="checkbox" id="always"><span>Always use this category for this merchant<br><span class="muted small">Adds a rule. Earlier and later transactions that match follow it.</span></span></label>
     <div class="field" id="ruleBox" hidden><label for="ruleIn">Names starting with</label>
       <input id="ruleIn" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(ruleStem(nameOf(t)))}">
@@ -138,8 +145,10 @@ function openTx(id) {
     sh.querySelector("#txSave").onclick = () => {
       const note = nin.value.replace(/\s+/g, " ").trim().slice(0, 120), noteChanged = note !== noteWas;
       const keepNote = () => { if (!state.notes) state.notes = {}; if (note) state.notes[t.id] = note; else delete state.notes[t.id]; };
-      const spIn = sh.querySelector("#txSpread"), spN = spIn ? Math.round(Number(spIn.value)) || 1 : spreadOf(t), spreadChanged = spN !== spreadOf(t);
-      const keepSpread = () => { if (!spIn) return; if (!state.spread) state.spread = {}; if (spN > 1) state.spread[t.id] = spN; else delete state.spread[t.id]; };
+      const spIn = sh.querySelector("#txSpread"), spWas = spreadOf(t) > 1 ? "w" + spreadOf(t) : monthsOf(t) > 1 ? "m" + monthsOf(t) : "1";
+      const spV = spIn ? spIn.value : spWas, spreadChanged = spV !== spWas;
+      const keepSpread = () => { if (!spIn) return; if (!state.spread) state.spread = {}; const n = Math.round(Number(spV.slice(1))) || 0;
+        if (spV[0] === "w" && n > 1) state.spread[t.id] = n; else if (spV[0] === "m" && n > 1) state.spread[t.id] = { m: n }; else delete state.spread[t.id]; };
       if (!sel) { if (noteChanged || spreadChanged) { keepNote(); keepSpread(); save(); closeSheet(); rerender(); toast(noteChanged ? "Note saved" : "Saved"); } else closeSheet(); return; }
       const always = al.checked;
       if (always) {
@@ -164,10 +173,15 @@ function headerPills() {
   if (DATA.consentUntil) { const left = daysBetween(TODAY, parseD(DATA.consentUntil)); if (left <= 14) p.push(`<span class="pill ochre"><span class="dot ochre"></span>Renew bank access in ${Math.max(0, left)} days</span>`); }
   const unc = toCategorise().length;
   if (unc) p.push(`<a class="pill" href="#month/todo"><span class="dot muted"></span>${unc} to categorise</a>`);
+  if (MODE === "yours" && TX().length) {
+    if (!state.nordnet.some(n => n.month === monthKey(TODAY))) p.push(`<a class="pill" href="#savings/nordnet"><span class="dot muted"></span>Type in Nordnet for ${esc(MONTHS[TODAY.getMonth()])}</a>`);
+    const lastM = lastCheckin("monthly");
+    if (!lastM || daysBetween(parseD(lastM), TODAY) >= 28) p.push(`<a class="pill" href="#sunday/log"><span class="dot muted"></span>Monthly review due</a>`);
+  }
   return p.length ? `<div class="pills">${p.join("")}</div>` : "";
 }
 /* Money out without a category, on any account and in any month, newest first. */
-const toCategorise = () => TX().filter(t => t.amount < 0 && catOf(t) === null).sort((a, b) => a.date < b.date ? 1 : a.date > b.date ? -1 : 0);
+const toCategorise = () => TX().filter(t => catOf(t) === null && !paidBack(t) && (t.amount < 0 || catSource(t).by === "look")).sort((a, b) => a.date < b.date ? 1 : a.date > b.date ? -1 : 0);
 function emptyNote() { return MODE === "yours" && !TX().length ? `<p class="empty">No bank data yet. Connect this device in Settings and the bank feed fills this in; your plans and rules are already loaded.</p>` : ""; }
 
 function renderWeek() {
@@ -240,7 +254,7 @@ function renderMonth() {
   <p class="bignote"><b>${kr(ms.total)}</b> spent of ${kr(plan)} planned${cur ? `, day ${upTo} of ${daysIn(mk)}` : ""}. Last month ${kr(lm.total)}</p>
   <div class="chart" id="paceChart"></div>
   ${todo.length ? `<section class="sec" id="a-todo"><div class="sec-h"><h2>To categorise</h2><span class="aside">${todo.length}, all months</span></div>
-    <div class="list">${todo.map(txRow).join("")}</div><p class="note">Counted as everyday until you pick a category. Tap a row.</p></section>` : ""}
+    <div class="list">${todo.map(txRow).join("")}</div><p class="note">Money out counts as everyday until you pick a category; money in counts as one-off income until you say what it was. Tap a row.</p></section>` : ""}
   <section class="sec">
     <div class="sec-h"><h2>By category</h2><span class="aside">Tap a line for its plan and transactions</span></div>
     <div class="cats">${cats}${unc ? `<div class="group-h">Not categorised</div><div class="cat" style="cursor:default"><span class="n">Uncategorised</span><span class="v">${krN(unc)}</span><span class="lm">Counted as everyday until you pick a category under To categorise.</span></div>` : ""}</div>
@@ -363,7 +377,8 @@ function renderSavings() {
     <div class="fig"><span class="k">ASK</span><span class="v">${kr(nn.ask || 0)}</span><span class="s">${esc(nnWhen)}</span></div>
     <div class="fig"><span class="k">Depot</span><span class="v">${kr(nn.depot || 0)}</span><span class="s">${esc(nnWhen)}</span></div>
   </div>
-  <div class="btns"><button class="btn quiet sm" id="nnBtn">Update Nordnet</button><button class="btn quiet sm" id="limBtn">Edit limits</button><button class="btn quiet sm" id="bufBtn">Buffer target</button></div>
+  <div class="btns" id="a-nordnet"><button class="btn quiet sm" id="nnBtn">Update Nordnet</button><button class="btn quiet sm" id="limBtn">Edit limits</button><button class="btn quiet sm" id="bufBtn">Buffer target</button></div>
+  ${guideBox()}
   <section class="sec"><div class="sec-h"><h2>Buffer at month-end</h2><span class="aside">Target ${kr(target)}</span></div>
     <div class="panel" style="display:flex;flex-direction:column;gap:10px">
       ${bufs.length ? `<p class="bignote">The ${esc(state.labels.own.toLowerCase())} held <b>${kr(lastBuf.value)}</b> the day before salary on ${esc(fmtDay(parseD(lastBuf.payday)))}.</p>
@@ -426,6 +441,48 @@ function renderSavings() {
     };
   });
 }
+
+/* The investing guide on Savings: information, not advice. The figures come from core.guidance(). */
+function guideBox() {
+  if (!TX().length) return "";
+  const g = guidance(), n = g.now, f = g.fitout;
+  const path = n.path.slice(1).map(p => `<div class="kv"><span class="k">From ${esc(fmtMonth(p.from))}${p.fromLate ? `<br><span class="muted small">late case ${esc(fmtMonth(p.fromLate))}</span>` : ""}</span><span class="v">${p.conservative >= 0 ? kr(p.conservative) + " a month" : "Short by " + kr(-p.conservative) + " a month"}<br><span class="muted small">${esc(p.label)}</span></span></div>`).join("");
+  return `<section class="sec" id="a-guide"><div class="sec-h"><h2>Investing guide</h2><span class="aside">${g.learning ? `Learning, ${g.cycles.length} of ${GUIDE.raiseAfter} pay cycles` : `${g.cycles.length} pay cycles`}</span></div>
+    <div class="panel" style="display:flex;flex-direction:column;gap:6px">
+      <p class="bignote">About <b>${kr(n.investable)}</b> a month can go to Nordnet now. Your standing order: ${kr(g.order)}</p>
+      ${g.noPhases ? `<p class="note">No savings phases in the state yet. Load the seed file in Settings; until then the guide sees only today's housing and pay.</p>` : ""}
+      ${path}
+      ${g.suggest ? `<p class="note">${g.suggest.kind === "raise" ? "Three pay cycles in a row carried more: the order could go up to " : "The last two pay cycles carried less: the order could come down to "}${kr(g.suggest.to)}</p>` : ""}
+      ${g.phaseWarning ? `<p class="note">From ${esc(fmtMonth(g.phaseWarning.from))} the figure falls to ${kr(g.phaseWarning.to)}, below your order.</p>` : ""}
+      ${g.sweep ? `<p class="note"><b>${kr(g.sweep.amount)}</b> of one-off money in is not moved yet${g.sweep.toAsk == null ? "." : `: ${kr(g.sweep.toAsk)} fits the ASK room${g.sweep.toDepot ? ", the other " + kr(g.sweep.toDepot) + " would go to the depot" : ""}`}${g.sweep.unnamed ? ` Say what it was under <a href="#month/todo">To categorise</a>.` : ""}</p>` : ""}
+      ${f ? `<p class="note">5th floor: ${kr(f.portfolio)} in ASK and depot plus this figure each month gives ${kr(f.base.value)} by ${esc(fmtMonth(f.base.month))}, no growth assumed. The loan would be ${kr(f.base.loan)}, or ${kr(f.base.loanIfDown)} if markets are 20 % down then.</p>` : ""}
+      <p class="note muted">Information, not advice: your pay less housing and your spending as learned from the pay cycles, less a margin for how much they vary, rounded down to 250. The app never moves money.</p>
+    </div></section>`;
+}
+/* App ideas and bugs: one field for anything to change in the app, kept in state and listed in the reports. */
+function openIdeas(msg) {
+  const all = (state.ideas || []).slice().sort((a, b) => a.date < b.date ? 1 : a.date > b.date ? -1 : 0), open = all.filter(i => !i.done), done = all.filter(i => i.done);
+  const row = i => `<div class="item"><span class="main"><span class="name">${esc(i.text)}</span><span class="sub">${esc(fmtDay(parseD(i.date)))}${i.done ? ", done" : ""}</span></span>
+    <button class="btn quiet sm" data-idone="${esc(i.id)}">${i.done ? "Reopen" : "Done"}</button><button class="btn quiet sm" data-idel="${esc(i.id)}" aria-label="Delete">×</button></div>`;
+  openSheet(`<h3>App ideas and bugs</h3>
+    <div class="field"><label for="ideaIn">Something to change in the app</label>
+      <textarea id="ideaIn" rows="3" maxlength="500" placeholder="What was slow, unclear, missing or wrong, and where"></textarea>
+      <span class="note">Listed in the weekly report and the monthly review, for the next build session.</span></div>
+    <div class="btns"><button class="btn" id="ideaSave">Save</button><button class="btn quiet" id="ideaClose">Close</button></div>
+    <p class="note" role="status">${esc(msg || "")}</p>
+    ${open.length ? `<div class="field"><label>Open, ${open.length}</label><div class="list" style="background:var(--ground)">${open.map(row).join("")}</div></div>` : ""}
+    ${done.length ? `<div class="field"><label>Done, ${done.length}</label><div class="list" style="background:var(--ground)">${done.map(row).join("")}</div></div>` : ""}`, sh => {
+    sh.querySelector("#ideaClose").onclick = closeSheet;
+    sh.querySelector("#ideaSave").onclick = () => {
+      const v = sh.querySelector("#ideaIn").value.replace(/\s+/g, " ").trim().slice(0, 500); if (!v) { sh.querySelector("#ideaIn").focus(); return; }
+      if (!state.ideas) state.ideas = [];
+      state.ideas.push({ id: "i" + Date.now().toString(36), date: ymd(TODAY), text: v }); save(); openIdeas("Saved.");
+    };
+    sh.querySelectorAll("[data-idone]").forEach(b => b.onclick = () => { const i = state.ideas.find(x => x.id === b.dataset.idone); if (!i) return; if (i.done) delete i.done; else i.done = ymd(TODAY); save(); openIdeas(); });
+    sh.querySelectorAll("[data-idel]").forEach(b => b.onclick = () => { if (!b.dataset.armed) { b.dataset.armed = "1"; b.textContent = "Delete?"; return; } state.ideas = state.ideas.filter(x => x.id !== b.dataset.idel); save(); openIdeas("Deleted."); });
+  });
+}
+$("#ideaBtn").onclick = () => openIdeas();
 
 function renderBuying() {
   const cands = cutCandidates(), idea = cands[0], mk = monthKey(TODAY), th = state.settings.wishlistThreshold;
@@ -539,6 +596,9 @@ function renderSunday() {
     <div><h3>Wishlist</h3>${due.length ? `<p class="note">${due.map(d => esc(d.name)).join(" and ")} ${due.length > 1 ? "are" : "is"} past the cooling-off days. <a href="#buying">Decide on the Buying screen</a></p>` : `<p class="note">Nothing due.</p>`}</div>
     <div><h3>One suggestion</h3><p class="note">${idea ? `${esc(idea.cat.name)}: ${esc(IDEAS[idea.cat.id] || "")}` : "None this week."}</p></div>
   </div>
+  <section class="sec" id="a-log"><div class="sec-h"><h2>Done a check-in?</h2><span class="aside">${lastM ? "Last review " + esc(fmtDay(parseD(lastM))) : "No review logged yet"}</span></div>
+    <p class="note">After a check-in with Claude (the check-in script or a pasted report), log it here, so the next reports start from today.</p>
+    <div class="btns"><button class="btn quiet sm" id="logWeek">Log weekly check-in</button><button class="btn${monthlyDue ? "" : " quiet"} sm" id="logMonth">Log monthly review</button></div></section>
   <section class="sec">
     <div class="sec-h"><h2>Check in with Claude</h2><span class="aside">${lastW ? "Last " + esc(fmtDay(parseD(lastW))) : "No check-ins yet"}</span></div>
     ${monthlyDue ? `<p class="note">${lastM ? `Last monthly review ${esc(fmtDay(parseD(lastM)))}.` : "No monthly review yet."} Time for one: it covers everything since then and the months before, so you can see where the money actually goes.</p>` : ""}
@@ -555,7 +615,10 @@ function renderSunday() {
     const ta = $("#reportText"), fallback = () => { ta.focus(); ta.select(); toast("Selected. Copy it from the menu."); };
     if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(ta.value).then(() => toast("Report copied"), fallback); else fallback();
   };
-  $("#markDone").onclick = () => { state.checkins.push({ date: ymd(TODAY), kind }); save(); render(); toast(kind === "monthly" ? "Monthly review logged" : "Check-in logged"); };
+  const logIt = k => { if (!state.checkins.some(c => c.date === ymd(TODAY) && c.kind === k)) state.checkins.push({ date: ymd(TODAY), kind: k }); save(); render(); toast(k === "monthly" ? "Monthly review logged" : "Check-in logged"); };
+  $("#markDone").onclick = () => logIt(kind);
+  $("#logWeek").onclick = () => logIt("weekly");
+  $("#logMonth").onclick = () => logIt("monthly");
 }
 /* ---------- settings ---------- */
 $("#settingsBtn").onclick = () => {
@@ -595,7 +658,10 @@ function loadStateText(text) {
   const err = validateState(s); if (err) return { ok: false, error: err };
   const prev = MODE === "yours" ? readJSON(KEY_STATE) : null;
   const next = normalise(Object.assign(baseState(), s));
-  if (prev) ["overrides", "notes", "spread", "decisions", "ratings", "snoozed", "wishlist", "gear", "subs", "gifts", "checkins"].forEach(k => { if (prev[k] && !s[k]) next[k] = prev[k]; });  // a fresh seed keeps what you've done
+  if (prev) ["overrides", "notes", "spread", "decisions", "ratings", "snoozed", "wishlist", "gear", "subs", "gifts", "checkins", "ideas"].forEach(k => { if (prev[k] && !s[k]) next[k] = prev[k]; });  // a fresh seed keeps what you've done
+  if (prev && Array.isArray(prev.categories)) next.categories = next.categories.map(c => { const p = prev.categories.find(x => x && x.id === c.id);   // and the plans and names you set in the app
+    return p ? Object.assign({}, c, p.plan != null ? { plan: p.plan } : {}, p.name ? { name: p.name } : {}) : c; });
+  if (prev && Array.isArray(prev.nordnet) && prev.nordnet.length) next.nordnet = prev.nordnet.concat((next.nordnet || []).filter(n => !prev.nordnet.some(p => p.month === n.month)));   // your Nordnet entries win over the model's
   /* and the figures you set in the app: limits you marked (law, proposed, estimate) and the buffer choices */
   const pS = prev && prev.savings;
   if (pS) {
@@ -678,8 +744,12 @@ window.addEventListener("hashchange", () => {
   closeSheet(); render();
   const a = route().a, el = a && document.getElementById("a-" + a);
   if (el) el.scrollIntoView({ block: "start" }); else window.scrollTo(0, 0);
+  openFromRoute();
 });
+/* #savings/nordnet (the header pill) opens the Nordnet sheet straight away. */
+function openFromRoute() { const r = route(); if (r.v === "savings" && r.a === "nordnet" && $("#nnBtn")) $("#nnBtn").click(); }
 render();
+openFromRoute();
 /* A connected device syncs when the app opens and when it comes back to the front after a while. */
 if (!window.FIN_NO_AUTOSYNC && connected()) {
   scheduleSync(50);
